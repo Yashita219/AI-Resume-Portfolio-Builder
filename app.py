@@ -48,7 +48,7 @@ API_KEY = get_api_key()
 
 client = genai.Client(api_key=API_KEY) if API_KEY else None
 
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = "gemini-3.5-flash"
 
 
 def generate_ai_content(prompt):
