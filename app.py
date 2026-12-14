@@ -2,9 +2,14 @@
 import os
 import re
 import json
+import time
+import random
+import html
+from io import BytesIO
+from urllib.parse import urlparse
+
 import streamlit as st
 from google import genai
-from xml.sax.saxutils import escape
 
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -19,9 +24,9 @@ from reportlab.platypus import (
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 
 
-# --------------------------------------------------
+# ==================================================
 # PAGE CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 st.set_page_config(
     page_title="AI Resume & Portfolio Builder",
@@ -33,9 +38,9 @@ st.title("AI Resume & Portfolio Builder")
 st.caption("Create professional resumes and portfolios using AI.")
 
 
-# --------------------------------------------------
+# ==================================================
 # GEMINI CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 def get_api_key():
     try:
@@ -46,92 +51,204 @@ def get_api_key():
 
 API_KEY = get_api_key()
 
+# Model recommended by the error message you received.
+MODEL_NAME = "gemini-3.5-flash-lite"
+
 client = genai.Client(api_key=API_KEY) if API_KEY else None
 
-MODEL_NAME = "gemini-3.5-flash"
 
+def generate_ai_content(prompt, max_attempts=3):
 
-def generate_ai_content(prompt):
     if client is None:
         raise ValueError(
-            "Gemini API key not configured. Add GEMINI_API_KEY to Streamlit secrets."
+            "Gemini API key not configured. "
+            "Add GEMINI_API_KEY to Streamlit secrets."
         )
 
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=prompt
+    last_error = None
+
+    for attempt in range(max_attempts):
+
+        try:
+            response = client.interactions.create(
+                model=MODEL_NAME,
+                input=prompt,
+                store=False
+            )
+
+            result = response.output_text
+
+            if not result:
+                raise ValueError("Gemini returned an empty response.")
+
+            return result.strip()
+
+        except Exception as error:
+
+            last_error = error
+            message = str(error).upper()
+
+            retryable = any(
+                code in message
+                for code in [
+                    "503",
+                    "UNAVAILABLE",
+                    "429",
+                    "RESOURCE_EXHAUSTED",
+                    "500",
+                    "INTERNAL",
+                    "502",
+                    "504"
+                ]
+            )
+
+            if not retryable or attempt == max_attempts - 1:
+                break
+
+            delay = min(2 ** (attempt + 1), 12)
+            time.sleep(delay + random.uniform(0, 1))
+
+    message = str(last_error)
+
+    if "503" in message or "UNAVAILABLE" in message.upper():
+        raise RuntimeError(
+            "Gemini is temporarily overloaded. "
+            "Automatic retries were attempted. Please try again later."
+        )
+
+    if "429" in message or "RESOURCE_EXHAUSTED" in message.upper():
+        raise RuntimeError(
+            "Gemini API quota or rate limit reached. "
+            "Check your Google AI Studio usage."
+        )
+
+    if "404" in message or "NOT_FOUND" in message.upper():
+        raise RuntimeError(
+            f"Model {MODEL_NAME} is unavailable for your API key. "
+            "Verify the available model names in Google AI Studio."
+        )
+
+    raise RuntimeError(f"Gemini error: {message}")
+
+
+# ==================================================
+# JSON HANDLING
+# ==================================================
+
+def extract_json(text):
+
+    text = str(text).strip()
+
+    text = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE
     )
 
-    return response.text.strip()
+    text = re.sub(r"\s*```$", "", text)
 
-
-def generate_ai_resume(data):
-    prompt = f"""
-You are a professional resume writer.
-
-Create improved, professional and ATS-friendly resume content
-using ONLY the information supplied below.
-
-Do not invent qualifications, experience, achievements,
-certifications, metrics or skills.
-
-Return valid JSON only, using this structure:
-
-{{
-    "summary": "Professional summary",
-    "skills": ["Skill 1", "Skill 2"],
-    "projects": ["Project 1", "Project 2"],
-    "experience": ["Experience 1"]
-}}
-
-Candidate information:
-{json.dumps(data, indent=2)}
-
-Job description:
-{data.get("job_description", "Not provided")}
-
-Instructions:
-1. Use professional language.
-2. Make the summary concise and relevant.
-3. Use action-oriented language.
-4. Preserve the original meaning of projects.
-5. Include relevant keywords only when supported by the candidate's information.
-6. Do not generate a cover letter.
-7. Do not return markdown code fences.
-"""
-
-    result = generate_ai_content(prompt)
-
-    # Extract JSON safely if the model adds extra text.
-    start = result.find("{")
-    end = result.rfind("}")
+    start = text.find("{")
+    end = text.rfind("}")
 
     if start == -1 or end == -1:
         raise ValueError("AI did not return valid JSON.")
 
-    result = json.loads(result[start:end + 1])
+    return json.loads(text[start:end + 1])
+
+
+def normalize_list(value):
+
+    if isinstance(value, list):
+        return "\n".join(
+            str(item).strip()
+            for item in value
+            if str(item).strip()
+        )
+
+    return str(value or "")
+
+
+# ==================================================
+# AI RESUME GENERATION
+# ==================================================
+
+def generate_ai_resume(data):
+
+    prompt = f"""
+You are a professional resume writer.
+
+Create professional and ATS-friendly resume content
+using ONLY the information provided.
+
+Do not invent qualifications, experience,
+achievements, certifications, metrics or skills.
+
+Return valid JSON only:
+
+{{
+    "summary": "Professional summary",
+    "skills": ["Skill 1", "Skill 2"],
+    "projects": ["Project 1"],
+    "experience": ["Experience 1"]
+}}
+
+Candidate information:
+
+{json.dumps(data, indent=2)}
+
+Job Description:
+
+{data.get("job_description", "Not provided")}
+
+Instructions:
+
+1. Use professional language.
+2. Keep the summary concise.
+3. Use action-oriented wording.
+4. Preserve project details.
+5. Use relevant keywords only when supported.
+6. Do not generate a cover letter.
+7. Return JSON without Markdown fences.
+"""
+
+    result = extract_json(generate_ai_content(prompt))
 
     return {
-        "summary": str(result.get("summary", data["summary"])),
-        "skills": result.get("skills", data["skills"]),
-        "projects": result.get("projects", data["projects"]),
-        "experience": result.get("experience", data["experience"])
+        "summary": str(
+            result.get("summary") or data["summary"]
+        ),
+        "skills": normalize_list(
+            result.get("skills", data["skills"])
+        ),
+        "projects": normalize_list(
+            result.get("projects", data["projects"])
+        ),
+        "experience": normalize_list(
+            result.get("experience", data["experience"])
+        )
     }
 
 
+# ==================================================
+# AI ATS REVIEW
+# ==================================================
+
 def generate_ai_ats_review(resume, job_description):
+
     prompt = f"""
-Act as an ATS resume reviewer.
+Act as a professional ATS resume reviewer.
 
-Compare the following resume with the job description.
+Compare this resume with the job description.
 
-Resume:
+RESUME:
 {resume}
 
-Job Description:
+JOB DESCRIPTION:
 {job_description}
 
 Provide:
+
 1. Relevant skills identified.
 2. Missing important keywords.
 3. Resume strengths.
@@ -145,36 +262,52 @@ Do not generate a cover letter.
     return generate_ai_content(prompt)
 
 
-# --------------------------------------------------
-# INPUT HELPERS
-# --------------------------------------------------
+# ==================================================
+# HELPER FUNCTIONS
+# ==================================================
 
 def safe(value):
-    return escape(str(value or "")).replace("\n", "<br/>")
+
+    return html.escape(
+        str(value or "")
+    ).replace("\n", "<br/>")
 
 
 def make_bullets(value):
-    lines = [
-        line.strip()
+
+    items = [
+        line.strip().lstrip("•- ").strip()
         for line in str(value or "").splitlines()
         if line.strip()
     ]
 
     return "<br/>".join(
-        f"• {safe(line)}" for line in lines
+        f"• {safe(item)}"
+        for item in items
     )
 
 
-def normalize_list(value):
-    if isinstance(value, list):
-        return "\n".join(str(item) for item in value)
+def safe_url(value):
 
-    return str(value or "")
+    value = str(value or "").strip()
+
+    if not value:
+        return ""
+
+    if "://" not in value:
+        value = "https://" + value
+
+    parsed = urlparse(value)
+
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return value
+
+    return ""
 
 
-# --------------------------------------------------
+# ==================================================
 # RESUME TEMPLATE
-# --------------------------------------------------
+# ==================================================
 
 template = st.selectbox(
     "Choose Resume Template",
@@ -186,9 +319,9 @@ template = st.selectbox(
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # PERSONAL DETAILS
-# --------------------------------------------------
+# ==================================================
 
 st.header("Personal Details")
 
@@ -200,9 +333,9 @@ linkedin = st.text_input("LinkedIn URL")
 github = st.text_input("GitHub URL")
 
 
-# --------------------------------------------------
+# ==================================================
 # EDUCATION DETAILS
-# --------------------------------------------------
+# ==================================================
 
 st.header("Education Details")
 
@@ -239,13 +372,17 @@ degree_options = [
     "Other"
 ]
 
-degree_option = st.selectbox("Select Course", degree_options)
+degree_option = st.selectbox(
+    "Select Course",
+    degree_options
+)
 
 degree = (
     st.text_input("Enter Course Name")
     if degree_option == "Other"
     else degree_option
 )
+
 
 college_options = [
     "Graphic Era University",
@@ -307,17 +444,28 @@ year10 = st.text_input("Class X Year")
 percent10 = st.text_input("Class X Percentage")
 
 
-# --------------------------------------------------
+# ==================================================
 # RESUME INFORMATION
-# --------------------------------------------------
+# ==================================================
 
 st.header("Resume Details")
 
 summary = st.text_area("Professional Summary")
-skills = st.text_area("Technical Skills")
-projects = st.text_area("Projects")
+
+skills = st.text_area(
+    "Technical Skills",
+    placeholder="Python\nC++\nSQL"
+)
+
+projects = st.text_area(
+    "Projects",
+    placeholder="Project name and description"
+)
+
 experience = st.text_area("Internship / Experience")
+
 certifications = st.text_area("Certifications")
+
 achievements = st.text_area("Achievements")
 
 job_description = st.text_area(
@@ -325,9 +473,9 @@ job_description = st.text_area(
 )
 
 
-# --------------------------------------------------
+# ==================================================
 # COLLECT DATA
-# --------------------------------------------------
+# ==================================================
 
 data = {
     "name": name,
@@ -356,11 +504,12 @@ data = {
 }
 
 
-# --------------------------------------------------
+# ==================================================
 # BUILD RESUME TEXT
-# --------------------------------------------------
+# ==================================================
 
 def build_resume_text(d):
+
     return f"""
 PERSONAL DETAILS
 Name: {d['name']}
@@ -398,16 +547,17 @@ ACHIEVEMENTS
 """
 
 
-# --------------------------------------------------
+# ==================================================
 # ATS SCORE
-# --------------------------------------------------
+# ==================================================
 
 def ats_score(resume_text, job_description):
+
     score = 0
     suggestions = []
 
     resume = resume_text.lower()
-    job = job_description.lower()
+    job = (job_description or "").lower()
 
     resume_words = set(
         re.findall(r"\b[a-zA-Z][a-zA-Z0-9+#.]*\b", resume)
@@ -427,6 +577,7 @@ def ats_score(resume_text, job_description):
     job_words -= stop_words
 
     if job_words:
+
         matched = resume_words.intersection(job_words)
 
         score += min(
@@ -438,9 +589,10 @@ def ats_score(resume_text, job_description):
 
         if missing:
             suggestions.append(
-                "Consider relevant job keywords: "
+                "Review relevant job keywords: "
                 + ", ".join(missing[:10])
             )
+
     else:
         suggestions.append(
             "Paste a job description for keyword comparison."
@@ -462,6 +614,7 @@ def ats_score(resume_text, job_description):
         "projects",
         "experience"
     ]:
+
         if section in resume:
             score += 5
         else:
@@ -485,7 +638,7 @@ def ats_score(resume_text, job_description):
 
     if len(found) < 5:
         suggestions.append(
-            "Add relevant technical skills."
+            "Add relevant technical skills where applicable."
         )
 
     word_count = len(resume_text.split())
@@ -501,44 +654,55 @@ def ats_score(resume_text, job_description):
             )
         else:
             suggestions.append(
-                "Keep your resume concise, ideally within 1–2 pages."
+                "Keep your resume concise."
             )
 
     return min(score, 100), suggestions
 
 
-# --------------------------------------------------
-# AI CONTENT GENERATION
-# --------------------------------------------------
+# ==================================================
+# AI RESUME GENERATION
+# ==================================================
 
 st.header("AI Resume Generation")
 
 if st.button("Generate AI Resume Content"):
+
     if not name.strip():
         st.error("Please enter your name first.")
+
     elif not any([
         summary.strip(),
         skills.strip(),
         projects.strip(),
         experience.strip()
     ]):
-        st.error("Enter some resume information before using AI.")
+        st.error("Enter resume information before using AI.")
+
     else:
+
         with st.spinner("Generating professional resume content..."):
+
             try:
+
                 ai_result = generate_ai_resume(data)
 
                 st.session_state["ai_result"] = ai_result
 
-                st.success("AI resume content generated successfully!")
+                st.success(
+                    "AI resume content generated successfully!"
+                )
 
-            except Exception as e:
-                st.error(f"AI generation failed: {e}")
+            except Exception as error:
+
+                st.error(f"AI generation failed: {error}")
 
 
-# --------------------------------------------------
+# ==================================================
 # DISPLAY EDITABLE AI CONTENT
-# --------------------------------------------------
+# ==================================================
+
+use_ai = False
 
 if "ai_result" in st.session_state:
 
@@ -554,19 +718,19 @@ if "ai_result" in st.session_state:
 
     ai_skills = st.text_area(
         "AI Technical Skills",
-        value=normalize_list(ai_result["skills"]),
+        value=ai_result["skills"],
         key="ai_skills"
     )
 
     ai_projects = st.text_area(
         "AI Projects",
-        value=normalize_list(ai_result["projects"]),
+        value=ai_result["projects"],
         key="ai_projects"
     )
 
     ai_experience = st.text_area(
         "AI Experience",
-        value=normalize_list(ai_result["experience"]),
+        value=ai_result["experience"],
         key="ai_experience"
     )
 
@@ -575,37 +739,35 @@ if "ai_result" in st.session_state:
         value=True
     )
 
-else:
-    use_ai = False
 
-
-# --------------------------------------------------
+# ==================================================
 # FINAL RESUME DATA
-# --------------------------------------------------
+# ==================================================
 
 final_data = data.copy()
 
 if use_ai and "ai_result" in st.session_state:
+
     final_data["summary"] = ai_summary
     final_data["skills"] = ai_skills
     final_data["projects"] = ai_projects
     final_data["experience"] = ai_experience
 
-
 resume_text = build_resume_text(final_data)
+
 word_count = len(resume_text.split())
 
 
-# --------------------------------------------------
-# RESUME PDF GENERATION
-# --------------------------------------------------
+# ==================================================
+# PDF GENERATION
+# ==================================================
 
-def create_resume_pdf(d):
+def create_resume_pdf(d, selected_template):
 
-    file_name = "Professional_Resume.pdf"
+    buffer = BytesIO()
 
     doc = SimpleDocTemplate(
-        file_name,
+        buffer,
         pagesize=A4,
         rightMargin=38,
         leftMargin=38,
@@ -617,7 +779,7 @@ def create_resume_pdf(d):
 
     main_color = (
         colors.black
-        if template == "ATS Simple Template"
+        if selected_template == "ATS Simple Template"
         else colors.HexColor("#1F4E79")
     )
 
@@ -712,9 +874,9 @@ def create_resume_pdf(d):
     education_data = [
         [
             Paragraph("<b>Examination</b>", normal_style),
-            Paragraph("<b>University</b>", normal_style),
+            Paragraph("<b>University / School</b>", normal_style),
             Paragraph("<b>Year</b>", normal_style),
-            Paragraph("<b>CPI/%</b>", normal_style)
+            Paragraph("<b>CPI / %</b>", normal_style)
         ],
         [
             Paragraph(safe(d["degree"]), normal_style),
@@ -738,22 +900,19 @@ def create_resume_pdf(d):
 
     education_table = Table(
         education_data,
-        colWidths=[170, 170, 70, 70]
+        colWidths=[145, 190, 65, 65]
     )
 
     education_table.setStyle(
         TableStyle([
-            ("FONTSIZE", (0, 0), (-1, -1), 9),
-            ("ALIGN", (0, 0), (1, -1), "LEFT"),
-            ("ALIGN", (2, 0), (-1, -1), "CENTER"),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
-            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
             ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.black)
         ])
     )
 
-    if template == "Two Column Professional Template":
+    if selected_template == "Two Column Professional Template":
 
         left_content = [
             Paragraph("CONTACT", white_heading),
@@ -764,24 +923,12 @@ def create_resume_pdf(d):
                 f"GitHub: {safe(d['github'])}",
                 white_text
             ),
-            Spacer(1, 8),
             Paragraph("SKILLS", white_heading),
-            Paragraph(
-                make_bullets(d["skills"]) or "N/A",
-                white_text
-            ),
-            Spacer(1, 8),
+            Paragraph(make_bullets(d["skills"]) or "N/A", white_text),
             Paragraph("CERTIFICATIONS", white_heading),
-            Paragraph(
-                make_bullets(d["certifications"]) or "N/A",
-                white_text
-            ),
-            Spacer(1, 8),
+            Paragraph(make_bullets(d["certifications"]) or "N/A", white_text),
             Paragraph("ACHIEVEMENTS", white_heading),
-            Paragraph(
-                make_bullets(d["achievements"]) or "N/A",
-                white_text
-            )
+            Paragraph(make_bullets(d["achievements"]) or "N/A", white_text)
         ]
 
         right_content = []
@@ -811,6 +958,7 @@ def create_resume_pdf(d):
 
             if title == "EDUCATION":
                 right_content.append(education_table)
+
             elif content:
                 right_content.append(
                     Paragraph(content, normal_style)
@@ -820,7 +968,7 @@ def create_resume_pdf(d):
 
         main_table = Table(
             [[left_content, right_content]],
-            colWidths=[155, 355]
+            colWidths=[155, 365]
         )
 
         main_table.setStyle(
@@ -870,6 +1018,7 @@ def create_resume_pdf(d):
 
             if title == "EDUCATION":
                 story.append(education_table)
+
             else:
                 story.append(
                     Paragraph(content, normal_style)
@@ -879,62 +1028,324 @@ def create_resume_pdf(d):
 
     doc.build(story)
 
-    return file_name
+    buffer.seek(0)
+
+    return buffer.getvalue()
 
 
-# --------------------------------------------------
+# ==================================================
 # PORTFOLIO GENERATION
-# --------------------------------------------------
+# ==================================================
 
 def generate_portfolio(d):
 
-    with open("portfolio.html", "r", encoding="utf-8") as file:
-        html = file.read()
+    name = html.escape(str(d.get("name") or "Your Name"))
+    role = html.escape(str(d.get("role") or "Professional"))
+    summary = html.escape(str(d.get("summary") or ""))
+    summary = summary.replace("\n", "<br>")
 
-    replacements = {
-        "{{name}}": d["name"],
-        "{{role}}": d["role"],
-        "{{email}}": d["email"],
-        "{{phone}}": d["phone"],
-        "{{linkedin}}": d["linkedin"],
-        "{{github}}": d["github"],
-        "{{summary}}": d["summary"],
-        "{{degree}}": d["degree"],
-        "{{college}}": d["college"],
-        "{{degree_year}}": d["degree_year"],
-        "{{cgpa}}": d["cgpa"],
-        "{{skills}}": d["skills"],
-        "{{projects}}": d["projects"],
-        "{{experience}}": d["experience"],
-        "{{certifications}}": d["certifications"],
-        "{{achievements}}": d["achievements"]
-    }
+    def link(label, value):
 
-    for key, value in replacements.items():
-        html = html.replace(key, escape(str(value or "")))
+        url = safe_url(value)
 
-    return html
+        if not url:
+            return ""
+
+        return (
+            f'<a href="{html.escape(url, quote=True)}" '
+            f'target="_blank" rel="noopener noreferrer">{label}</a>'
+        )
+
+    email = str(d.get("email") or "").strip()
+
+    email_link = ""
+
+    if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        email_link = (
+            f'<a href="mailto:{html.escape(email, quote=True)}">'
+            f'{html.escape(email)}</a>'
+        )
+
+    github_link = link("GitHub", d.get("github"))
+    linkedin_link = link("LinkedIn", d.get("linkedin"))
+
+    skills_html = "".join(
+        f"<li>{html.escape(item)}</li>"
+        for item in str(d.get("skills") or "").splitlines()
+        if item.strip()
+    )
+
+    projects_html = "".join(
+        f"<article class='item'><p>{html.escape(item.strip())}</p></article>"
+        for item in str(d.get("projects") or "").splitlines()
+        if item.strip()
+    )
+
+    experience_html = "".join(
+        f"<li>{html.escape(item.strip())}</li>"
+        for item in str(d.get("experience") or "").splitlines()
+        if item.strip()
+    )
+
+    certification_html = "".join(
+        f"<li>{html.escape(item.strip())}</li>"
+        for item in str(d.get("certifications") or "").splitlines()
+        if item.strip()
+    )
+
+    achievements_html = "".join(
+        f"<li>{html.escape(item.strip())}</li>"
+        for item in str(d.get("achievements") or "").splitlines()
+        if item.strip()
+    )
+
+    education = f"""
+    <h3>{html.escape(str(d.get('degree') or ''))}</h3>
+    <p>{html.escape(str(d.get('college') or ''))}</p>
+    <p>{html.escape(str(d.get('degree_year') or ''))}</p>
+    <p>{'CGPA: ' + html.escape(str(d.get('cgpa'))) if d.get('cgpa') else ''}</p>
+    """
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>{name} | Portfolio</title>
+
+<style>
+
+* {{
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}}
+
+body {{
+    font-family: Arial, sans-serif;
+    background: #f4f7fb;
+    color: #263445;
+    line-height: 1.7;
+}}
+
+nav {{
+    background: white;
+    padding: 18px 8%;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+}}
+
+nav strong {{
+    font-size: 22px;
+    color: #14213d;
+}}
+
+nav a {{
+    text-decoration: none;
+    margin-left: 18px;
+    color: #263445;
+}}
+
+.hero {{
+    background: linear-gradient(120deg, #14213d, #2563eb);
+    color: white;
+    padding: 90px 8%;
+}}
+
+.hero h1 {{
+    font-size: 48px;
+    margin-bottom: 10px;
+}}
+
+.hero h2 {{
+    color: #dbeafe;
+    font-weight: normal;
+    margin-bottom: 18px;
+}}
+
+.hero p {{
+    max-width: 700px;
+}}
+
+.social {{
+    margin-top: 25px;
+}}
+
+.social a {{
+    color: white;
+    border: 1px solid white;
+    padding: 9px 15px;
+    border-radius: 5px;
+    margin-right: 10px;
+    text-decoration: none;
+}}
+
+main {{
+    max-width: 1050px;
+    margin: 35px auto;
+    padding: 0 20px;
+}}
+
+section {{
+    background: white;
+    margin-bottom: 25px;
+    padding: 30px;
+    border-radius: 12px;
+    box-shadow: 0 4px 18px rgba(0,0,0,0.04);
+}}
+
+section h2 {{
+    color: #14213d;
+    margin-bottom: 18px;
+    border-bottom: 2px solid #e7edf7;
+    padding-bottom: 10px;
+}}
+
+.item {{
+    border-left: 3px solid #2563eb;
+    padding: 10px 18px;
+    margin-bottom: 15px;
+}}
+
+li {{
+    margin: 8px 0 8px 20px;
+}}
+
+footer {{
+    text-align: center;
+    padding: 25px;
+    color: #64748b;
+}}
+
+@media(max-width:600px) {{
+    .hero h1 {{
+        font-size: 34px;
+    }}
+
+    nav {{
+        gap: 12px;
+    }}
+
+    nav a {{
+        margin-left: 0;
+        margin-right: 10px;
+    }}
+}}
+
+</style>
+</head>
+
+<body>
+
+<nav>
+    <strong>{name}</strong>
+
+    <div>
+        <a href="#about">About</a>
+        <a href="#education">Education</a>
+        <a href="#skills">Skills</a>
+        <a href="#projects">Projects</a>
+        <a href="#contact">Contact</a>
+    </div>
+</nav>
+
+<header class="hero">
+
+    <h1>{name}</h1>
+
+    <h2>{role}</h2>
+
+    <p>{summary or "Welcome to my professional portfolio."}</p>
+
+    <div class="social">
+        {email_link}
+        {linkedin_link}
+        {github_link}
+    </div>
+
+</header>
+
+<main>
+
+<section id="about">
+    <h2>About Me</h2>
+    <p>{summary or "Professional summary not provided."}</p>
+</section>
+
+<section id="education">
+    <h2>Education</h2>
+    {education}
+</section>
+
+<section id="skills">
+    <h2>Technical Skills</h2>
+    <ul>{skills_html or "<li>Skills not provided.</li>"}</ul>
+</section>
+
+<section id="projects">
+    <h2>Projects</h2>
+    {projects_html or "<p>No projects provided.</p>"}
+</section>
+
+<section id="experience">
+    <h2>Internship & Experience</h2>
+    <ul>{experience_html or "<li>Not provided.</li>"}</ul>
+</section>
+
+<section id="certifications">
+    <h2>Certifications</h2>
+    <ul>{certification_html or "<li>Not provided.</li>"}</ul>
+</section>
+
+<section id="achievements">
+    <h2>Achievements</h2>
+    <ul>{achievements_html or "<li>Not provided.</li>"}</ul>
+</section>
+
+<section id="contact">
+    <h2>Contact</h2>
+    <p>{email_link}</p>
+    <p>{html.escape(str(d.get('phone') or ''))}</p>
+    <p>{linkedin_link}</p>
+    <p>{github_link}</p>
+</section>
+
+</main>
+
+<footer>
+    © {name} | Professional Portfolio
+</footer>
+
+</body>
+</html>
+"""
 
 
-# --------------------------------------------------
+# ==================================================
 # RESUME LENGTH
-# --------------------------------------------------
+# ==================================================
 
 if word_count > 650:
+
     st.warning(
         "Resume may cover two pages. Consider the two-column template."
     )
+
 elif word_count > 450:
-    st.info(
-        "Resume is lengthy. Consider a two-column layout."
-    )
+
+    st.info("Resume is lengthy. Consider a two-column layout.")
+
 else:
+
     st.success("Resume length is suitable.")
 
 
-# --------------------------------------------------
+# ==================================================
 # MAIN ACTIONS
-# --------------------------------------------------
+# ==================================================
 
 st.header("Generate Your Documents")
 
@@ -950,20 +1361,8 @@ with col1:
             job_description
         )
 
-        st.subheader("ATS Analysis")
-
-        st.progress(score / 100)
-
-        st.success(f"Estimated ATS Score: {score}%")
-
-        st.caption(
-            "This is a keyword-based estimate, not an official ATS result."
-        )
-
-        st.subheader("Suggestions")
-
-        for index, suggestion in enumerate(suggestions, 1):
-            st.write(f"{index}. {suggestion}")
+        st.session_state["ats_score"] = score
+        st.session_state["ats_suggestions"] = suggestions
 
 
 with col2:
@@ -971,10 +1370,15 @@ with col2:
     if st.button("AI ATS Review", use_container_width=True):
 
         if not job_description.strip():
+
             st.warning("Please enter a job description first.")
+
         else:
+
             with st.spinner("Reviewing your resume..."):
+
                 try:
+
                     review = generate_ai_ats_review(
                         resume_text,
                         job_description
@@ -983,65 +1387,122 @@ with col2:
                     st.session_state["ats_review"] = review
 
                 except Exception as error:
-                    st.error(str(error))
+
+                    st.error(f"AI ATS Review failed: {error}")
 
 
 with col3:
 
-    if st.button("Generate Resume PDF", use_container_width=True):
+    if st.button("Prepare Resume PDF", use_container_width=True):
 
         if not name.strip():
-            st.error("Please enter your name.")
-        else:
-            try:
-                pdf_file = create_resume_pdf(final_data)
 
-                with open(pdf_file, "rb") as file:
-                    st.download_button(
-                        label="Download Resume PDF",
-                        data=file.read(),
-                        file_name="Professional_Resume.pdf",
-                        mime="application/pdf"
-                    )
+            st.error("Please enter your name.")
+
+        else:
+
+            try:
+
+                pdf_bytes = create_resume_pdf(
+                    final_data,
+                    template
+                )
+
+                st.session_state["resume_pdf"] = pdf_bytes
+
+                st.success("Resume PDF prepared successfully.")
 
             except Exception as error:
+
                 st.error(f"PDF generation failed: {error}")
 
 
-# --------------------------------------------------
+# ==================================================
+# DISPLAY ATS SCORE
+# ==================================================
+
+if "ats_score" in st.session_state:
+
+    st.subheader("ATS Analysis")
+
+    score = st.session_state["ats_score"]
+
+    st.progress(score / 100)
+
+    st.success(f"Estimated ATS Score: {score}%")
+
+    st.caption(
+        "This is a keyword-based estimate, not an official ATS result."
+    )
+
+    for index, suggestion in enumerate(
+        st.session_state["ats_suggestions"],
+        1
+    ):
+
+        st.write(f"{index}. {suggestion}")
+
+
+# ==================================================
+# DOWNLOAD RESUME
+# ==================================================
+
+if "resume_pdf" in st.session_state:
+
+    st.download_button(
+        label="Download Resume PDF",
+        data=st.session_state["resume_pdf"],
+        file_name="Professional_Resume.pdf",
+        mime="application/pdf",
+        use_container_width=True
+    )
+
+
+# ==================================================
 # SHOW AI ATS REVIEW
-# --------------------------------------------------
+# ==================================================
 
 if "ats_review" in st.session_state:
 
     st.subheader("AI ATS Review")
 
-    st.write(st.session_state["ats_review"])
+    st.markdown(st.session_state["ats_review"])
 
 
-# --------------------------------------------------
-# PORTFOLIO
-# --------------------------------------------------
+# ==================================================
+# PORTFOLIO WEBSITE
+# ==================================================
 
 st.header("Portfolio Website")
 
-if st.button("Generate Portfolio Website"):
+st.caption(
+    "Generate a standalone portfolio website using your resume information."
+)
 
-    try:
-        portfolio_html = generate_portfolio(final_data)
+if st.button("Generate Portfolio Website", type="primary"):
 
-        st.session_state["portfolio_html"] = portfolio_html
+    if not name.strip():
 
-        st.success("Portfolio generated successfully!")
+        st.error("Please enter your name first.")
 
-    except FileNotFoundError:
-        st.error(
-            "portfolio.html was not found. "
-            "Keep it in the same folder as app.py."
-        )
-    except Exception as error:
-        st.error(f"Portfolio generation failed: {error}")
+    else:
 
+        try:
+
+            portfolio_html = generate_portfolio(final_data)
+
+            st.session_state["portfolio_html"] = portfolio_html
+
+            st.success("Portfolio generated successfully!")
+
+        except Exception as error:
+
+            st.error(f"Portfolio generation failed: {error}")
+
+
+# ==================================================
+# PORTFOLIO PREVIEW AND DOWNLOAD
+# ==================================================
 
 if "portfolio_html" in st.session_state:
 
@@ -1049,13 +1510,14 @@ if "portfolio_html" in st.session_state:
 
     st.components.v1.html(
         st.session_state["portfolio_html"],
-        height=600,
+        height=750,
         scrolling=True
     )
 
     st.download_button(
-        label="Download Portfolio HTML",
+        label="Download Portfolio Website",
         data=st.session_state["portfolio_html"],
         file_name="portfolio.html",
-        mime="text/html"
+        mime="text/html",
+        use_container_width=True
     )
